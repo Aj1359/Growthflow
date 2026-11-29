@@ -92,6 +92,19 @@ router.get('/:id/progress', async (req: Request, res: Response) => {
       [req.params.id, orgId]
     );
 
+    // Top failure reasons so the UI can explain immediately why messages failed
+    const { rows: failureReasons } = await client.query(
+      `SELECT COALESCE(error_code, 'UNKNOWN') as error_code,
+              COALESCE(error_message, 'Message rejected by Meta') as error_message,
+              COUNT(*)::int as count
+       FROM messages
+       WHERE campaign_id = $1 AND org_id = $2 AND status = 'failed'
+       GROUP BY error_code, error_message
+       ORDER BY count DESC
+       LIMIT 5`,
+      [req.params.id, orgId]
+    );
+
     const c = counts[0] || { total: 0, queued: 0, sending: 0, sent_only: 0, delivered: 0, read: 0, failed: 0, skipped: 0 };
     return res.json({
       data: {
@@ -107,6 +120,7 @@ router.get('/:id/progress', async (req: Request, res: Response) => {
           skipped: c.skipped,
           replied: replyCount[0]?.replied || 0,
         },
+        failure_reasons: failureReasons,
       },
     });
   } catch (err: any) {
@@ -251,14 +265,16 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
       });
     }
 
-    // 3. Upload Header Media (Image, Video, Document) to Meta if provided
+    // 3. Upload Header Media (Image, Video, Document) to Meta Media API so sending uses verified { id }
     let mediaId: string | null = null;
+    const hType = (template.header_type || '').toLowerCase();
+    const isMediaTemplate = hType === 'image' || hType === 'video' || hType === 'document';
+    const waClient = new WhatsAppClient(graph_version || 'v21.0');
     const uploadedFile = (req.files && Array.isArray(req.files) && req.files.length > 0)
       ? (req.files as Express.Multer.File[])[0]
       : req.file;
 
     if (uploadedFile) {
-      const waClient = new WhatsAppClient(graph_version || 'v21.0');
       try {
         const upRes = await waClient.uploadMedia(
           phone_number_id,
@@ -274,13 +290,33 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
           error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
         });
       }
-    } else if (header_image_url && typeof header_image_url === 'string' && header_image_url.trim()) {
-      mediaId = header_image_url.trim();
-    } else if (['image', 'video', 'document'].includes((template.header_type || '').toLowerCase())) {
+    } else if (isMediaTemplate) {
       const headerComp = (template.components || []).find((c: any) => c.type === 'HEADER');
       const handle = headerComp?.example?.header_handle?.[0];
-      if (handle) {
-        mediaId = handle;
+      const fallbackImg = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800&fm=jpg';
+      const sourceUrl =
+        (header_image_url && typeof header_image_url === 'string' && header_image_url.trim()) ||
+        handle ||
+        (hType === 'image' ? fallbackImg : null);
+
+      if (sourceUrl) {
+        try {
+          const upRes = await waClient.uploadMediaFromUrl(
+            phone_number_id,
+            token,
+            sourceUrl,
+            hType as 'image' | 'video' | 'document'
+          );
+          mediaId = upRes.mediaId;
+        } catch (mediaErr: any) {
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            error: {
+              code: 'MEDIA_UPLOAD_FAILED',
+              message: `Header media could not be verified/uploaded to Meta: ${mediaErr.message}`,
+            },
+          });
+        }
       }
     }
 
@@ -457,22 +493,41 @@ router.post('/:id/retry-failed', async (req: Request, res: Response) => {
   }
 });
 
-// ── POST /api/campaigns/test-send (Single Number Immediate Test) ────────────
+// ── POST /api/campaigns/test-send (Single or Multiple Test Numbers) ───────────
 router.post('/test-send', async (req: Request, res: Response) => {
   const orgId = getOrgId(req);
-  const { template_id, phone, customer_name, header_image_url } = req.body || {};
+  const { template_id, phone, phones, customer_name, header_image_url } = req.body || {};
 
-  if (!template_id || !phone) {
+  const rawInputs: string[] = Array.isArray(phones)
+    ? phones.map(String)
+    : String(phones || phone || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  if (!template_id || rawInputs.length === 0) {
     return res.status(400).json({
-      error: { code: 'INVALID_INPUT', message: 'template_id and phone are required' },
+      error: { code: 'INVALID_INPUT', message: 'template_id and at least one phone number are required' },
     });
   }
 
-  const phoneRes = normalisePhoneNumber(String(phone), 'IN');
-  if (!phoneRes.isValid || !phoneRes.e164) {
+  if (rawInputs.length > 10) {
     return res.status(400).json({
-      error: { code: 'INVALID_PHONE', message: `Invalid phone number: ${phone}` },
+      error: { code: 'TOO_MANY_TEST_NUMBERS', message: 'Test send allows up to 10 phone numbers at once. Use Broadcast for larger lists.' },
     });
+  }
+
+  const normalizedPhones: string[] = [];
+  for (const p of rawInputs) {
+    const phoneRes = normalisePhoneNumber(p, 'IN');
+    if (!phoneRes.isValid || !phoneRes.e164) {
+      return res.status(400).json({
+        error: { code: 'INVALID_PHONE', message: `Invalid phone number: ${p}` },
+      });
+    }
+    if (!normalizedPhones.includes(phoneRes.e164)) {
+      normalizedPhones.push(phoneRes.e164);
+    }
   }
 
   let client;
@@ -505,95 +560,113 @@ router.post('/test-send', async (req: Request, res: Response) => {
     const template = tRows[0];
     const waClient = new WhatsAppClient(graph_version || 'v21.0');
     const components: any[] = [];
+    let usedMediaId: string | null = null;
 
-    // 1. Header media
+    // 1. Upload Header media directly to Meta Media API so sending uses { id } (never external { link } timeouts/drops)
     const hType = (template.header_type || template.header_format || '').toLowerCase();
     if (hType === 'image' || hType === 'video' || hType === 'document') {
       const headerComp = (template.components || []).find((c: any) => c.type === 'HEADER');
       const handle = headerComp?.example?.header_handle?.[0];
-      const fallbackImg = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800';
+      const fallbackImg = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800&fm=jpg';
       const rawMedia =
         (typeof header_image_url === 'string' && header_image_url.trim()) ||
         handle ||
         (hType === 'image' ? fallbackImg : null);
 
       if (rawMedia) {
-        const isUrl = rawMedia.startsWith('http://') || rawMedia.startsWith('https://');
-        const mediaParam = isUrl ? { link: rawMedia } : { id: rawMedia };
+        const upRes = await waClient.uploadMediaFromUrl(
+          phone_number_id,
+          token,
+          rawMedia,
+          hType as 'image' | 'video' | 'document'
+        );
+        usedMediaId = upRes.mediaId;
+
         if (hType === 'video') {
-          components.push({ type: 'header', parameters: [{ type: 'video', video: mediaParam }] });
+          components.push({ type: 'header', parameters: [{ type: 'video', video: { id: usedMediaId } }] });
         } else if (hType === 'document') {
           components.push({
             type: 'header',
-            parameters: [
-              {
-                type: 'document',
-                document: isUrl ? { link: rawMedia, filename: 'document.pdf' } : { id: rawMedia, filename: 'document.pdf' },
-              },
-            ],
+            parameters: [{ type: 'document', document: { id: usedMediaId, filename: 'document.pdf' } }],
           });
         } else {
-          components.push({ type: 'header', parameters: [{ type: 'image', image: mediaParam }] });
+          components.push({ type: 'header', parameters: [{ type: 'image', image: { id: usedMediaId } }] });
         }
       }
     }
 
-    // 2. Body variables
+    // 2. Body variables (sanitized for Meta Cloud API)
     const comps = Array.isArray(template.components) ? template.components : [];
     const bodyComp = comps.find((c: any) => c.type === 'BODY');
     const varMatches = Array.from(new Set(((bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || []) as string[]));
     const bodyParams: any[] = [];
     for (let idx = 0; idx < varMatches.length; idx++) {
-      let textVal = idx === 0 ? (String(customer_name || '').trim() || 'Customer') : '';
-      if (!textVal) {
-        textVal = idx === 1 ? 'special offer' : idx === 2 ? 'SPECIAL' : 'valued customer';
-      }
+      const rawVal = idx === 0 ? String(customer_name || '').trim() : '';
+      const cleanVal = rawVal.replace(/[\r\n\t]+/g, ' ').replace(/ {5,}/g, '    ').trim();
+      const textVal = cleanVal || (idx === 1 ? 'special offer' : idx === 2 ? 'SPECIAL' : 'valued customer');
       bodyParams.push({ type: 'text', text: textVal.slice(0, 1024) });
     }
     if (bodyParams.length > 0) {
       components.push({ type: 'body', parameters: bodyParams });
     }
 
-    let result = await waClient.sendTemplate(
-      phone_number_id,
-      token,
-      phoneRes.e164,
-      template.name,
-      template.language || 'en',
-      components
-    );
-
-    if (!result.success && Number(result.error?.code) === 132001) {
-      const fallbackLang = template.language === 'en_US' || template.language === 'en_IN' ? 'en' : 'en_US';
-      result = await waClient.sendTemplate(
+    const results: Array<{ phone: string; success: boolean; wa_message_id?: string; error?: string }> = [];
+    for (const targetPhone of normalizedPhones) {
+      let result = await waClient.sendTemplate(
         phone_number_id,
         token,
-        phoneRes.e164,
+        targetPhone,
         template.name,
-        fallbackLang,
+        template.language || 'en',
         components
       );
+
+      if (!result.success && Number(result.error?.code) === 132001) {
+        const fallbackLang = template.language === 'en_US' || template.language === 'en_IN' ? 'en' : 'en_US';
+        result = await waClient.sendTemplate(
+          phone_number_id,
+          token,
+          targetPhone,
+          template.name,
+          fallbackLang,
+          components
+        );
+      }
+
+      results.push({
+        phone: targetPhone,
+        success: result.success,
+        wa_message_id: result.wa_message_id,
+        error: result.error?.message,
+      });
     }
 
-    if (!result.success) {
+    const sentCount = results.filter((r) => r.success).length;
+    const failedCount = results.length - sentCount;
+
+    if (sentCount === 0) {
       return res.status(400).json({
         error: {
-          code: String(result.error?.code || 'META_SEND_FAILED'),
-          message: result.error?.message || 'Meta rejected test template send',
+          code: 'META_SEND_FAILED',
+          message: results[0]?.error || 'Meta rejected test template send',
         },
+        data: { sent_count: 0, failed_count: failedCount, used_media_id: usedMediaId, results },
       });
     }
 
     return res.json({
       data: {
         success: true,
-        wa_message_id: result.wa_message_id,
-        phone: phoneRes.e164,
+        sent_count: sentCount,
+        failed_count: failedCount,
+        used_media_id: usedMediaId,
+        wa_message_id: results.find((r) => r.wa_message_id)?.wa_message_id,
+        results,
       },
     });
   } catch (err: any) {
     logger.error({ err: err.message }, 'Failed test-send template');
-    return res.status(500).json({
+    return res.status(400).json({
       error: { code: 'TEST_SEND_FAILED', message: err.message },
     });
   } finally {

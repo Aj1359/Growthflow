@@ -487,7 +487,12 @@ export default function PostsTemplatesPage() {
           onClose={() => setShowTestModal(false)}
           onSent={(res) => {
             setShowTestModal(false);
-            showToast(`Test message sent successfully! WA ID: ${res.wa_message_id || 'OK'}`);
+            const sentCount = res?.sent_count ?? 1;
+            const failedCount = res?.failed_count ?? 0;
+            const mediaNote = res?.used_media_id ? ` | Media ID: ${res.used_media_id}` : '';
+            showToast(
+              `Test sent to ${sentCount} number(s)${failedCount ? ` (${failedCount} failed)` : ''}${mediaNote} | WA ID: ${res?.wa_message_id || 'OK'}`
+            );
           }}
         />
       )}
@@ -690,36 +695,13 @@ function TestSendModal({
     setLoading(true);
     setError(null);
 
-    const components: any[] = [];
-    const hasHeader = template.header_type === 'image' || Boolean(template.header_url);
-    if (hasHeader) {
-      components.push({
-        type: 'header',
-        parameters: [
-          {
-            type: 'image',
-            image: {
-              link: template.header_url || 'https://images.unsplash.com/photo-1579208575657-c595a05383b7?w=800',
-            },
-          },
-        ],
-      });
-    }
-
-    const hasBodyVar = /\{\{\d+\}\}/.test(template.body || '');
-    if (hasBodyVar && customerName.trim()) {
-      components.push({
-        type: 'body',
-        parameters: [{ type: 'text', text: customerName.trim() }],
-      });
-    }
-
     try {
       const customMap = getCustomTemplateImages();
       const resolvedMediaUrl = customMap[template.name] || template.header_url;
       const res = await api.campaigns.testSend({
         template_id: (template as any).id || 1,
         phone: phone.trim(),
+        phones: phone.trim(),
         customer_name: customerName.trim() || 'Customer',
         header_image_url:
           resolvedMediaUrl && ['image', 'video', 'document'].includes(template.header_type || '')
@@ -765,15 +747,18 @@ function TestSendModal({
 
         <form onSubmit={handleSend} className="space-y-3.5 text-xs">
           <div>
-            <label className="label">Send Test To Mobile Number *</label>
+            <label className="label">Send Test To Mobile Number(s) *</label>
             <input
               type="text"
               className="input font-mono font-bold"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+919876543210"
+              placeholder="+91 7439879074, +91 8240813577"
               required
             />
+            <p className="text-[10px] text-gray-500 mt-1">
+              Enter 1 or more numbers separated by commas (up to 10). Only these numbers will receive the test—never your contact list.
+            </p>
           </div>
 
           <div>
@@ -845,17 +830,8 @@ function BroadcastModal({
       .filter((r) => r.mobile && r.mobile.replace(/[^0-9]/g, '').length >= 8);
   }, [customers]);
 
-  // 2. Selected IDs state (defaults to selecting all valid recipients)
-  const [selectedIds, setSelectedIds] = useState<Set<number | string>>(() => {
-    return new Set(validRecipients.map((r) => r.id));
-  });
-
-  // Keep in sync if customers load asynchronously after opening modal
-  useEffect(() => {
-    if (validRecipients.length > 0 && selectedIds.size === 0) {
-      setSelectedIds(new Set(validRecipients.map((r) => r.id)));
-    }
-  }, [validRecipients]);
+  // 2. Selected IDs state (defaults to EMPTY so you never accidentally blast all contacts)
+  const [selectedIds, setSelectedIds] = useState<Set<number | string>>(() => new Set());
 
   // 3. Filtered recipients based on search query and active tab
   const filteredRecipients = useMemo(() => {
@@ -927,6 +903,13 @@ function BroadcastModal({
     if (selectedIds.size === 0) {
       alert('Please select at least one recipient to broadcast to.');
       return;
+    }
+
+    if (selectedIds.size > 20) {
+      const ok = window.confirm(
+        `You are about to queue a real WhatsApp broadcast to ${selectedIds.size} customers using "${template.name}". Continue?`
+      );
+      if (!ok) return;
     }
 
     setLoading(true);
@@ -1027,10 +1010,17 @@ function BroadcastModal({
             <div className="flex items-center gap-1.5 text-xs">
               <button
                 type="button"
+                onClick={() => setSelectedIds(new Set(filteredRecipients.slice(0, 10).map((r) => r.id)))}
+                className="px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-white border border-blue-300 rounded-md hover:bg-blue-50 transition-colors"
+              >
+                First 10
+              </button>
+              <button
+                type="button"
                 onClick={selectAll}
                 className="px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-white border border-emerald-300 rounded-md hover:bg-emerald-50 transition-colors"
               >
-                Select All
+                Select All ({filteredRecipients.length})
               </button>
               <button
                 type="button"

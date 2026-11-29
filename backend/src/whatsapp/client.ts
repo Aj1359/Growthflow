@@ -95,6 +95,99 @@ export class WhatsAppClient {
   }
 
   /**
+   * 3b. uploadMediaFromUrl
+   * Downloads media from a URL (including scontent.whatsapp.net example URLs, Unsplash, Drive, ImgBB),
+   * verifies magic bytes & MIME type, and uploads to Meta Media API so sending uses reliable { id }.
+   */
+  async uploadMediaFromUrl(
+    phoneNumberId: string,
+    token: string,
+    mediaUrlOrId: string,
+    expectedType: 'image' | 'video' | 'document' = 'image'
+  ): Promise<{ mediaId: string }> {
+    const trimmed = String(mediaUrlOrId || '').trim();
+    if (!trimmed) {
+      throw new Error('Empty media URL or ID');
+    }
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      // Already a Meta media_id
+      return { mediaId: trimmed };
+    }
+
+    // Force JPEG for Unsplash URLs to prevent CDN from returning WebP (rejected by WhatsApp template headers)
+    let fetchUrl = trimmed;
+    if (fetchUrl.includes('images.unsplash.com') && !fetchUrl.includes('fm=')) {
+      fetchUrl += (fetchUrl.includes('?') ? '&' : '?') + 'fm=jpg';
+    }
+
+    const res = await fetch(fetchUrl, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; GrowthFlowMediaFetcher/1.0)',
+        Accept:
+          expectedType === 'video'
+            ? 'video/mp4,application/octet-stream,*/*;q=0.8'
+            : expectedType === 'document'
+              ? 'application/pdf,application/octet-stream,*/*;q=0.8'
+              : 'image/jpeg,image/png,*/*;q=0.8',
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`Could not download header media from URL (HTTP ${res.status})`);
+    }
+
+    const headerMime = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (headerMime.startsWith('text/html') || headerMime === 'application/json') {
+      throw new Error(
+        'Header URL returned a webpage instead of a direct image/media file. Please use a direct .jpg/.png link or upload a file.'
+      );
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    if (buf.length < 64) {
+      throw new Error('Downloaded media file is empty or corrupt');
+    }
+
+    // Detect actual format from file signature magic bytes
+    let mimeType = headerMime || 'application/octet-stream';
+    let filename = 'media.bin';
+
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isWebp = buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
+    const isGif = buf.slice(0, 3).toString('ascii') === 'GIF';
+    const isPdf = buf.slice(0, 4).toString('ascii') === '%PDF';
+    const isMp4 = buf.slice(4, 8).toString('ascii') === 'ftyp';
+
+    if (isJpeg) {
+      mimeType = 'image/jpeg';
+      filename = 'header.jpg';
+    } else if (isPng) {
+      mimeType = 'image/png';
+      filename = 'header.png';
+    } else if (isPdf) {
+      mimeType = 'application/pdf';
+      filename = 'document.pdf';
+    } else if (isMp4 || mimeType.startsWith('video/')) {
+      mimeType = 'video/mp4';
+      filename = 'video.mp4';
+    } else if (isWebp || isGif) {
+      throw new Error(
+        `Header image is ${isWebp ? 'WebP' : 'GIF'}, which WhatsApp Cloud API does not deliver for template headers. Please use a JPG or PNG image.`
+      );
+    } else if (expectedType === 'image') {
+      if (!mimeType.startsWith('image/')) {
+        throw new Error(`Invalid image content-type (${mimeType}). Please provide a direct JPG or PNG link.`);
+      }
+      filename = mimeType.includes('png') ? 'header.png' : 'header.jpg';
+    }
+
+    return this.uploadMedia(phoneNumberId, token, buf, mimeType, filename);
+  }
+
+  /**
    * 4. uploadTemplateSample
    * POST /{app-id}/uploads?file_length=&file_type=&file_name= -> upload ID
    * POST /{upload-id} with header Authorization: OAuth <token>, file_offset: 0 -> returns handle h

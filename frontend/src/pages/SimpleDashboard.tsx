@@ -648,15 +648,46 @@ export default function SimpleDashboard() {
                 </>
               )}
               {campaignProgress.campaign?.status === 'paused' && (
-                <button
-                  onClick={() => handleResume(selectedCampaignId)}
-                  className="btn-primary text-xs px-3 py-1.5 flex items-center gap-1"
-                >
-                  <Play size={13} /> Resume
-                </button>
+                <>
+                  <button
+                    onClick={() => handleResume(selectedCampaignId)}
+                    className="btn-primary text-xs px-3 py-1.5 flex items-center gap-1"
+                  >
+                    <Play size={13} /> Resume
+                  </button>
+                  <button
+                    onClick={() => handleCancel(selectedCampaignId)}
+                    className="btn-secondary text-xs px-3 py-1.5 flex items-center gap-1 text-red-600 hover:bg-red-50"
+                  >
+                    <XCircle size={13} /> Cancel
+                  </button>
+                </>
               )}
             </div>
           </div>
+
+          {(campaignProgress.campaign?.pause_reason || (campaignProgress.failure_reasons && campaignProgress.failure_reasons.length > 0)) && (
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900 space-y-1.5">
+              <div className="font-bold flex items-center gap-1.5 text-red-800">
+                <AlertCircle size={15} className="text-red-600 shrink-0" />
+                <span>Meta Delivery / Dispatch Error Details</span>
+              </div>
+              {campaignProgress.campaign?.pause_reason && (
+                <p className="text-red-800 font-semibold">
+                  Pause Reason: {campaignProgress.campaign.pause_reason}
+                </p>
+              )}
+              {campaignProgress.failure_reasons && campaignProgress.failure_reasons.length > 0 && (
+                <ul className="list-disc pl-5 space-y-0.5 text-[11px] font-mono text-red-800">
+                  {campaignProgress.failure_reasons.map((fr: any, idx: number) => (
+                    <li key={idx}>
+                      <strong>{fr.count}x</strong> [Code {fr.error_code}]: {fr.error_message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {/* Four Real Status Tabs */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

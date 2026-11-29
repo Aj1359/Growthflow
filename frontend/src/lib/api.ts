@@ -105,6 +105,7 @@ export const api = {
     testSend: (payload: {
       template_id: number | string;
       phone: string;
+      phones?: string;
       customer_name?: string;
       header_image_url?: string;
     }) =>

@@ -151,8 +151,11 @@ const handleWebhookPost = async (req: Request, res: Response) => {
               const ts = statusObj.timestamp ? new Date(parseInt(statusObj.timestamp, 10) * 1000) : new Date();
 
               if (status === 'failed') {
-                const errCode = String(statusObj.errors?.[0]?.code || 'UNKNOWN');
-                const errMsg = String(statusObj.errors?.[0]?.title || statusObj.errors?.[0]?.message || 'Message failed');
+                const errObj = statusObj.errors?.[0] || {};
+                const errCode = String(errObj.code || 'UNKNOWN');
+                const baseMsg = String(errObj.title || errObj.message || 'Message failed');
+                const detailMsg = errObj.error_data?.details ? String(errObj.error_data.details) : '';
+                const errMsg = detailMsg && !baseMsg.includes(detailMsg) ? `${baseMsg} (${detailMsg})` : baseMsg;
 
                 // 'failed' always wins
                 await dbClient.query(

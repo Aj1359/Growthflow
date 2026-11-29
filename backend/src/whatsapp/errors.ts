@@ -10,7 +10,13 @@ export const RETRYABLE_CODES = new Set([
 
 export const CAMPAIGN_FATAL_CODES = new Set([
   190,    // Access token expired or invalid
+  131042, // Business eligibility payment issue
   131048, // Spam rate limit reached
+  131053, // Media upload / download error
+  132000, // Template does not exist
+  132012, // Template parameter format mismatch
+  132015, // Template is paused
+  132016, // Template is disabled
 ]);
 
 export const PERMANENT_FAILURE_CODES = new Set([
@@ -40,11 +46,21 @@ export function classifyMetaError(code: number | undefined, httpStatus?: number)
   }
 
   if (code && CAMPAIGN_FATAL_CODES.has(code)) {
+    const fatalMessages: Record<number, string> = {
+      190: 'WhatsApp Access Token expired or invalid',
+      131042: 'Meta Business payment / billing eligibility error (#131042)',
+      131048: 'Meta spam or 24-hour conversation limit reached (#131048)',
+      131053: 'Template header media URL/file could not be downloaded by Meta (#131053)',
+      132000: 'Template does not exist or wrong language (#132000)',
+      132012: 'Template parameter format mismatch (#132012)',
+      132015: 'Template is paused by Meta (#132015)',
+      132016: 'Template is permanently disabled by Meta (#132016)',
+    };
     return {
       severity: 'campaign_fatal',
       isRetryable: false,
       isCampaignFatal: true,
-      message: code === 190 ? 'WhatsApp Access Token expired or invalid' : 'Meta spam rate limit reached',
+      message: fatalMessages[code] || `Meta campaign-blocking error (${code})`,
     };
   }
 

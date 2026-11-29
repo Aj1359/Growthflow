@@ -77,7 +77,7 @@ export async function processSendingBatch(): Promise<number> {
         AND c.status = 'active'
         AND ${scopeToBrand('o')}
       ORDER BY m.id ASC
-      LIMIT 40
+      LIMIT 10
       FOR UPDATE OF m SKIP LOCKED
     `);
 
@@ -104,6 +104,7 @@ export async function processSendingBatch(): Promise<number> {
 
     const waClients: Record<string, WhatsAppClient> = {};
     const decryptedTokens: Record<string, string> = {};
+    const uploadedMediaCache: Record<string, string> = {};
 
     for (const msg of batch) {
       const graphVersion = msg.graph_version || 'v21.0';
@@ -131,11 +132,40 @@ export async function processSendingBatch(): Promise<number> {
       // Prepare components: Image Header + Dynamic Variables
       const components: any[] = [];
 
-      // 1. Header Media (supports Image, Video, Document)
+      // 1. Header Media (supports Image, Video, Document — always ensures uploaded Meta Media ID)
       const hType = (msg.header_type || msg.header_format || '').toLowerCase();
       if (hType === 'image' || hType === 'video' || hType === 'document') {
-        const fallbackImageUrl = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800';
-        const rawMedia = msg.media_id || (hType === 'image' ? fallbackImageUrl : null);
+        const fallbackImageUrl = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800&fm=jpg';
+        let rawMedia = uploadedMediaCache[msg.campaign_id] || msg.media_id || (hType === 'image' ? fallbackImageUrl : null);
+
+        if (rawMedia && (rawMedia.startsWith('http://') || rawMedia.startsWith('https://'))) {
+          try {
+            const upRes = await waClient.uploadMediaFromUrl(
+              msg.phone_number_id,
+              token,
+              rawMedia,
+              hType as 'image' | 'video' | 'document'
+            );
+            rawMedia = upRes.mediaId;
+            uploadedMediaCache[msg.campaign_id] = rawMedia;
+            await client.query(`UPDATE campaigns SET media_id = $1 WHERE id = $2`, [rawMedia, msg.campaign_id]);
+          } catch (mediaErr: any) {
+            await client.query(
+              `UPDATE campaigns SET status = 'paused', pause_reason = $1 WHERE id = $2`,
+              [`Header media error: ${mediaErr.message}`, msg.campaign_id]
+            );
+            await client.query(
+              `UPDATE messages SET status = 'failed', failed_at = NOW(), locked_at = NULL, error_code = '131053', error_message = $1 WHERE id = $2`,
+              [mediaErr.message, msg.id]
+            );
+            await client.query(
+              `UPDATE messages SET status = 'queued', locked_at = NULL WHERE campaign_id = $1 AND status = 'sending'`,
+              [msg.campaign_id]
+            );
+            break;
+          }
+        }
+
         if (rawMedia) {
           const isUrl = typeof rawMedia === 'string' && (rawMedia.startsWith('http://') || rawMedia.startsWith('https://'));
           const mediaParam = isUrl ? { link: rawMedia } : { id: rawMedia };
@@ -165,7 +195,7 @@ export async function processSendingBatch(): Promise<number> {
       // Check template body components for variable count
       const comps = Array.isArray(msg.template_components) ? msg.template_components : [];
       const bodyComp = comps.find((c: any) => c.type === 'BODY');
-      const varMatches = (bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || [];
+      const varMatches = Array.from(new Set(((bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || []) as string[]));
 
       for (let idx = 0; idx < varMatches.length; idx++) {
         const key = String(idx + 1);
@@ -176,14 +206,17 @@ export async function processSendingBatch(): Promise<number> {
           textVal = msg.campaign_vars?.[key] || '';
         }
 
-        // Meta Cloud API strictly forbids empty string parameters (#131008)
-        if (!textVal || String(textVal).trim() === '') {
-          textVal = idx === 1 ? 'special offer' : (idx === 2 ? 'SPECIAL' : 'valued customer');
-        }
+        // Meta Cloud API strictly forbids empty string parameters (#131008) as well as \n, \t, or 5+ spaces
+        const sanitized = String(textVal)
+          .replace(/[\r\n\t]+/g, ' ')
+          .replace(/ {5,}/g, '    ')
+          .trim();
+
+        const finalVal = sanitized || (idx === 1 ? 'special offer' : idx === 2 ? 'SPECIAL' : 'valued customer');
 
         bodyParams.push({
           type: 'text',
-          text: String(textVal).slice(0, 1024),
+          text: finalVal.slice(0, 1024),
         });
       }
 
@@ -234,13 +267,13 @@ export async function processSendingBatch(): Promise<number> {
         const classified = classifyMetaError(code);
 
         if (classified.isCampaignFatal) {
-          // Pause the entire campaign and set a banner reason (codes 190, 131048)
+          // Pause the entire campaign and revert remaining sending rows in this batch back to queued
           await client.query(`
             UPDATE campaigns
             SET status = 'paused',
                 pause_reason = $1
             WHERE id = $2
-          `, [err.message || 'Meta Campaign Fatal Error (Token Expired or Spam Limit)', msg.campaign_id]);
+          `, [err.message || classified.message, msg.campaign_id]);
 
           await client.query(`
             UPDATE messages
@@ -251,6 +284,13 @@ export async function processSendingBatch(): Promise<number> {
                 error_message = $2
             WHERE id = $3
           `, [String(code || 'CAMPAIGN_FATAL'), err.message || classified.message, msg.id]);
+
+          await client.query(`
+            UPDATE messages
+            SET status = 'queued', locked_at = NULL
+            WHERE campaign_id = $1 AND status = 'sending'
+          `, [msg.campaign_id]);
+          break;
         } else if (classified.isRetryable && msg.attempt_count < 4) {
           // Exponential backoff: 30s, 2m, 10m, 30m
           const delaySec = RETRY_BACKOFF_SECONDS[msg.attempt_count] || 1800;
@@ -276,6 +316,17 @@ export async function processSendingBatch(): Promise<number> {
             WHERE id = $3
           `, [String(code || 'PERMANENT_FAIL'), err.message || 'Message dispatch failed', msg.id]);
         }
+      }
+
+      // Smooth per-message pacing (~100ms) + check if user paused/cancelled mid-batch
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const { rows: stRows } = await client.query(`SELECT status FROM campaigns WHERE id = $1`, [msg.campaign_id]);
+      if (stRows[0]?.status !== 'running') {
+        await client.query(
+          `UPDATE messages SET status = 'queued', locked_at = NULL WHERE campaign_id = $1 AND status = 'sending'`,
+          [msg.campaign_id]
+        );
+        break;
       }
     }
 
