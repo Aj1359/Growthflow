@@ -715,16 +715,17 @@ function TestSendModal({
     }
 
     try {
-      // Create campaign for test send
-      const fd = new FormData();
-      fd.append('name', `Test - ${template.name}`);
-      fd.append('template_id', String((template as any).id || 1));
       const customMap = getCustomTemplateImages();
       const resolvedMediaUrl = customMap[template.name] || template.header_url;
-      if (resolvedMediaUrl && ['image', 'video', 'document'].includes(template.header_type || '')) {
-        fd.append('header_image_url', resolvedMediaUrl);
-      }
-      const res = await api.campaigns.create(fd);
+      const res = await api.campaigns.testSend({
+        template_id: (template as any).id || 1,
+        phone: phone.trim(),
+        customer_name: customerName.trim() || 'Customer',
+        header_image_url:
+          resolvedMediaUrl && ['image', 'video', 'document'].includes(template.header_type || '')
+            ? resolvedMediaUrl
+            : undefined,
+      });
       onSent(res);
     } catch (err: any) {
       setError(err.message || 'Failed to dispatch test message');

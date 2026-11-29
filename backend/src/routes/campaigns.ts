@@ -9,6 +9,7 @@ import { env } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { getOrgId } from './settings.js';
 import { logger } from '../config/logger.js';
+import { normalisePhoneNumber } from '../lib/phone.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -334,15 +335,18 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
 
     const campaign = campRows[0];
 
-    // 6. Bulk Insert Messages rows with status 'queued' and idempotency_key
-    for (const c of eligibleContacts) {
-      const idempotencyKey = `camp_${campaign.id}_c_${c.id}_1`;
+    // 6. Bulk Insert Messages rows with status 'queued' and idempotency_key in a single batch query
+    if (eligibleContacts.length > 0) {
+      const contactIds = eligibleContacts.map((c) => c.id);
+      const idempotencyKeys = eligibleContacts.map((c) => `camp_${campaign.id}_c_${c.id}_1`);
       await client.query(
         `INSERT INTO messages (
            org_id, campaign_id, contact_id, idempotency_key, status, next_attempt_at
-         ) VALUES ($1, $2, $3, $4, 'queued', NOW())
+         )
+         SELECT $1, $2, cid, ikey, 'queued', NOW()
+         FROM unnest($3::bigint[], $4::text[]) AS t(cid, ikey)
          ON CONFLICT (idempotency_key) DO NOTHING`,
-        [orgId, campaign.id, c.id, idempotencyKey]
+        [orgId, campaign.id, contactIds, idempotencyKeys]
       );
     }
 
@@ -448,6 +452,150 @@ router.post('/:id/retry-failed', async (req: Request, res: Response) => {
     );
 
     return res.json({ data: { requeued: rowCount } });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// ── POST /api/campaigns/test-send (Single Number Immediate Test) ────────────
+router.post('/test-send', async (req: Request, res: Response) => {
+  const orgId = getOrgId(req);
+  const { template_id, phone, customer_name, header_image_url } = req.body || {};
+
+  if (!template_id || !phone) {
+    return res.status(400).json({
+      error: { code: 'INVALID_INPUT', message: 'template_id and phone are required' },
+    });
+  }
+
+  const phoneRes = normalisePhoneNumber(String(phone), 'IN');
+  if (!phoneRes.isValid || !phoneRes.e164) {
+    return res.status(400).json({
+      error: { code: 'INVALID_PHONE', message: `Invalid phone number: ${phone}` },
+    });
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+
+    const { rows: accRows } = await client.query(
+      `SELECT phone_number_id, token_encrypted, graph_version FROM whatsapp_accounts WHERE org_id = $1`,
+      [orgId]
+    );
+    if (accRows.length === 0) {
+      return res.status(400).json({
+        error: { code: 'WHATSAPP_NOT_CONFIGURED', message: 'WhatsApp account not configured' },
+      });
+    }
+
+    const { phone_number_id, token_encrypted, graph_version } = accRows[0];
+    const token = decryptToken(token_encrypted, env.ENCRYPTION_KEY);
+
+    const { rows: tRows } = await client.query(
+      `SELECT id, name, language, status, header_type, header_format, components FROM templates WHERE id = $1 AND org_id = $2`,
+      [parseInt(String(template_id), 10), orgId]
+    );
+    if (tRows.length === 0) {
+      return res.status(404).json({
+        error: { code: 'TEMPLATE_NOT_FOUND', message: 'Template not found' },
+      });
+    }
+
+    const template = tRows[0];
+    const waClient = new WhatsAppClient(graph_version || 'v21.0');
+    const components: any[] = [];
+
+    // 1. Header media
+    const hType = (template.header_type || template.header_format || '').toLowerCase();
+    if (hType === 'image' || hType === 'video' || hType === 'document') {
+      const headerComp = (template.components || []).find((c: any) => c.type === 'HEADER');
+      const handle = headerComp?.example?.header_handle?.[0];
+      const fallbackImg = 'https://images.unsplash.com/photo-1515562141207-7a88fb7ce338?w=800';
+      const rawMedia =
+        (typeof header_image_url === 'string' && header_image_url.trim()) ||
+        handle ||
+        (hType === 'image' ? fallbackImg : null);
+
+      if (rawMedia) {
+        const isUrl = rawMedia.startsWith('http://') || rawMedia.startsWith('https://');
+        const mediaParam = isUrl ? { link: rawMedia } : { id: rawMedia };
+        if (hType === 'video') {
+          components.push({ type: 'header', parameters: [{ type: 'video', video: mediaParam }] });
+        } else if (hType === 'document') {
+          components.push({
+            type: 'header',
+            parameters: [
+              {
+                type: 'document',
+                document: isUrl ? { link: rawMedia, filename: 'document.pdf' } : { id: rawMedia, filename: 'document.pdf' },
+              },
+            ],
+          });
+        } else {
+          components.push({ type: 'header', parameters: [{ type: 'image', image: mediaParam }] });
+        }
+      }
+    }
+
+    // 2. Body variables
+    const comps = Array.isArray(template.components) ? template.components : [];
+    const bodyComp = comps.find((c: any) => c.type === 'BODY');
+    const varMatches = Array.from(new Set(((bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || []) as string[]));
+    const bodyParams: any[] = [];
+    for (let idx = 0; idx < varMatches.length; idx++) {
+      let textVal = idx === 0 ? (String(customer_name || '').trim() || 'Customer') : '';
+      if (!textVal) {
+        textVal = idx === 1 ? 'special offer' : idx === 2 ? 'SPECIAL' : 'valued customer';
+      }
+      bodyParams.push({ type: 'text', text: textVal.slice(0, 1024) });
+    }
+    if (bodyParams.length > 0) {
+      components.push({ type: 'body', parameters: bodyParams });
+    }
+
+    let result = await waClient.sendTemplate(
+      phone_number_id,
+      token,
+      phoneRes.e164,
+      template.name,
+      template.language || 'en',
+      components
+    );
+
+    if (!result.success && Number(result.error?.code) === 132001) {
+      const fallbackLang = template.language === 'en_US' || template.language === 'en_IN' ? 'en' : 'en_US';
+      result = await waClient.sendTemplate(
+        phone_number_id,
+        token,
+        phoneRes.e164,
+        template.name,
+        fallbackLang,
+        components
+      );
+    }
+
+    if (!result.success) {
+      return res.status(400).json({
+        error: {
+          code: String(result.error?.code || 'META_SEND_FAILED'),
+          message: result.error?.message || 'Meta rejected test template send',
+        },
+      });
+    }
+
+    return res.json({
+      data: {
+        success: true,
+        wa_message_id: result.wa_message_id,
+        phone: phoneRes.e164,
+      },
+    });
+  } catch (err: any) {
+    logger.error({ err: err.message }, 'Failed test-send template');
+    return res.status(500).json({
+      error: { code: 'TEST_SEND_FAILED', message: err.message },
+    });
   } finally {
     if (client) client.release();
   }

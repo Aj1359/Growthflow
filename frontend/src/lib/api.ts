@@ -102,6 +102,16 @@ export const api = {
     },
     create: (formData: FormData) =>
       request<any>('/api/campaigns', { method: 'POST', body: formData }, true),
+    testSend: (payload: {
+      template_id: number | string;
+      phone: string;
+      customer_name?: string;
+      header_image_url?: string;
+    }) =>
+      request<any>('/api/campaigns/test-send', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
     pause: (id: string | number) => request<any>(`/api/campaigns/${id}/pause`, { method: 'POST' }),
     resume: (id: string | number) => request<any>(`/api/campaigns/${id}/resume`, { method: 'POST' }),
     cancel: (id: string | number) => request<any>(`/api/campaigns/${id}/cancel`, { method: 'POST' }),
